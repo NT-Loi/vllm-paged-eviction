@@ -4,7 +4,8 @@
 
 import copy
 from dataclasses import dataclass
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar, Optional
+
 
 import numpy as np
 import torch
@@ -64,6 +65,29 @@ from vllm.v1.attention.backends.utils import (
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
+
+# ---------------------------------------------------------------------------
+# Paged-eviction tracker registry
+# ---------------------------------------------------------------------------
+# The GPUModelRunner registers a BlockEvictionTracker here when
+# paged eviction is enabled.  It is consulted in do_kv_cache_update().
+_EVICTION_TRACKER: Optional["BlockEvictionTracker"] = None
+# Metadata supplied by the model runner for the current forward step:
+# {req_id: (block_table for this req, num_tokens_so_far)}
+_EVICTION_STEP_META: Optional[dict] = None
+
+
+def register_eviction_tracker(tracker: "BlockEvictionTracker | None") -> None:
+    """Register (or clear) the global eviction tracker."""
+    global _EVICTION_TRACKER
+    _EVICTION_TRACKER = tracker
+
+
+def set_eviction_step_meta(meta: "dict | None") -> None:
+    """Supply per-step request metadata to the eviction hook."""
+    global _EVICTION_STEP_META
+    _EVICTION_STEP_META = meta
+
 
 
 class FlashAttentionBackend(AttentionBackend):
@@ -894,6 +918,68 @@ class FlashAttentionImpl(AttentionImpl):
             layer._k_scale,
             layer._v_scale,
         )
+
+        # --- Paged eviction: update block scores ---
+        if _EVICTION_TRACKER is not None and _EVICTION_STEP_META is not None:
+            try:
+                self._update_eviction_scores(
+                    key_cache=key_cache,
+                    value_cache=value_cache,
+                    slot_mapping=slot_mapping,
+                    meta=_EVICTION_STEP_META,
+                )
+            except Exception as exc:  # never crash the forward pass
+                logger.warning("Eviction score update failed: %s", exc)
+
+
+    def _update_eviction_scores(
+        self,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        meta: dict,
+    ) -> None:
+        """Update per-block eviction scores for all active requests.
+
+        ``meta`` is a dict produced by GPUModelRunner:
+            req_id (str) -> {
+                'block_table': list[int],   # physical block IDs
+                'num_tokens':  int,         # current KV length
+                'query_len':   int,         # tokens being written this step
+            }
+
+        Only decode-phase requests (query_len == 1) are scored; prefill
+        scoring is deferred to reduce overhead.
+        """
+        tracker = _EVICTION_TRACKER
+        if tracker is None:
+            return
+        from vllm.v1.attention.kv_eviction import BlockEvictionTracker
+        block_size = key_cache.shape[1]  # shape: (num_blocks, block_size, H, D)
+
+        for req_id, info in meta.items():
+            block_table = info.get('block_table', [])
+            num_tokens = info.get('num_tokens', 0)
+            query_len = info.get('query_len', 1)
+            if not block_table or query_len > 1:
+                # Skip prefill requests (heavy, handled offline)
+                continue
+            # Which block was just written?
+            last_token_idx = num_tokens - 1
+            blk_idx = last_token_idx // block_size
+            if blk_idx >= len(block_table):
+                continue
+            phys_blk = block_table[blk_idx]
+            if phys_blk < 0 or phys_blk >= key_cache.shape[0]:
+                continue
+            blk_k = key_cache[phys_blk]    # [block_size, H, D]
+            blk_v = value_cache[phys_blk]  # [block_size, H, D]
+            score = BlockEvictionTracker.compute_block_score_from_kv(
+                blk_k, blk_v, tracker.evict_method
+            )
+            is_new = (num_tokens % block_size == 1)  # just started a new block
+            tracker.update_block_score(req_id, blk_idx, score, is_new_block=is_new)
+            tracker.set_num_tokens(req_id, num_tokens)
 
     def _forward_with_dcp(
         self,

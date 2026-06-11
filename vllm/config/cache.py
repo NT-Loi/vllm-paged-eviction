@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import field
-from typing import ClassVar, Literal
+from dataclasses import dataclass, field
+from typing import ClassVar, Literal, Optional
 
 from pydantic import Field, SkipValidation, field_validator, model_validator
 
@@ -36,6 +36,65 @@ MambaDType = Literal["auto", "float32", "float16"]
 MambaCacheMode = Literal["all", "align", "none"]
 PrefixCachingHashAlgo = Literal["sha256", "sha256_cbor", "xxhash", "xxhash_cbor"]
 KVOffloadingBackend = Literal["native", "lmcache"]
+
+
+# ---------------------------------------------------------------------------
+# Paged Eviction Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass
+class PagedEvictConfig:
+    """Configuration for KV-cache eviction strategies.
+
+    Supported evict_method values:
+      - "none"           : Full Cache – no eviction (baseline)
+      - "streamingLLM"   : StreamingLLM (Xiao et al., 2023)
+      - "inverse_key_l2": Inverse Key L2-Norm (Devoto et al., 2024)
+      - "local"          : PagedEviction local  (EACL 2026)
+      - "global"         : PagedEviction global (EACL 2026)
+      - "keydiff"        : KeyDiff (Park et al., NeurIPS 2025)
+    """
+
+    evict_method: str = "none"
+    """Token/block eviction strategy."""
+
+    cache_budget: int = 512
+    """Maximum number of KV-cache tokens to retain per request.
+    Must be >= 3 * block_size when evict_method != 'none'."""
+
+    initial_blocks: int = 1
+    """Number of leading blocks to treat as attention sinks (always kept)."""
+
+    topk_blocks: int = 3
+    """For 'local' method only: neighbourhood window size (candidate blocks
+    considered for eviction). Ignored for other methods."""
+
+    disable_evict_prefill: bool = True
+    """If True, prefill eviction is skipped and only decode-phase eviction
+    is performed. Recommended default to avoid scratch-buffer overhead."""
+
+    def __post_init__(self) -> None:
+        valid_methods = {
+            "none", "streamingLLM", "inverse_key_l2",
+            "local", "global", "keydiff",
+        }
+        if self.evict_method not in valid_methods:
+            raise ValueError(
+                f"PagedEvictConfig.evict_method must be one of "
+                f"{sorted(valid_methods)}, got '{self.evict_method}'."
+            )
+        if self.evict_method == "local" and self.topk_blocks <= 1:
+            raise ValueError(
+                "topk_blocks must be > 1 when using 'local' evict_method. "
+                f"Got {self.topk_blocks}."
+            )
+        if self.cache_budget < 128:
+            import warnings
+            warnings.warn(
+                f"PagedEvictConfig.cache_budget={self.cache_budget} is very "
+                "small; setting to 128."
+            )
+            self.cache_budget = 128
 
 
 @config
@@ -155,6 +214,12 @@ class CacheConfig:
     necessary for implementing this optimization in some models (e.g. Gemma3n)
     """
 
+    paged_evict_config: Optional["PagedEvictConfig"] = field(
+        default=None,
+    )
+    """Optional KV-cache eviction configuration. When set, activates one of
+    the supported eviction strategies during inference."""
+
     kv_cache_memory_bytes: int | None = None
     """Size of KV Cache per GPU in bytes. By default, this is set to None
     and vllm can automatically infer the kv cache size based on
@@ -205,6 +270,8 @@ class CacheConfig:
             "num_cpu_blocks",
             # WIP feature toggle not impacting compiled graph shape
             "kv_sharing_fast_prefill",
+            # Eviction config – runtime knob, does not change compiled graph
+            "paged_evict_config",
         }
 
         from vllm.config.utils import get_hash_factors, hash_factors

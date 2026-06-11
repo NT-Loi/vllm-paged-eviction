@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from vllm.config.attention import AttentionConfig
-from vllm.config.cache import CacheConfig
+from vllm.config.cache import CacheConfig, PagedEvictConfig
 from vllm.config.compilation import (
     CompilationConfig,
     CompilationMode,
@@ -65,6 +65,7 @@ __all__ = [
     "AttentionConfig",
     # From vllm.config.cache
     "CacheConfig",
+    "PagedEvictConfig",
     # From vllm.config.compilation
     "CompilationConfig",
     "CompilationMode",

@@ -446,6 +446,31 @@ class KVCacheManager:
         """
         self.block_pool.evict_blocks(block_ids)
 
+    def evict_request_blocks(
+        self,
+        req_id: str,
+        phys_block_ids: list[int],
+    ) -> None:
+        """Free specific physical blocks from a request's block table.
+
+        Used by the paged-eviction path to remove low-importance blocks
+        from a running request without terminating it.
+
+        The blocks are removed from the coordinator's internal
+        ``req_to_blocks`` list and returned to the free pool.  If prefix
+        caching is enabled, the block's hash entry is also cleared.
+
+        Args:
+            req_id:        The request identifier.
+            phys_block_ids: Physical block IDs (from BlockPool) to free.
+        """
+        if not phys_block_ids:
+            return
+        # Delegate to coordinator which owns req_to_blocks
+        self.coordinator.evict_request_blocks(req_id, phys_block_ids)
+
+
+
     def reset_prefix_cache(self) -> bool:
         """Reset prefix cache. This function may be used in RLHF
         flows to invalidate prefix caching after the weights are updated,

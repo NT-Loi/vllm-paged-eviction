@@ -201,8 +201,13 @@ class ModelRunnerOutput:
     # req_id -> routed experts ndarray of shape (seq_len, num_moe_layers, top_k)
     routed_experts_dict: dict[str, np.ndarray] | None = None
 
+    # req_id → list of physical block IDs to evict from the request's block
+    # table this step.  Set by the GPU worker when paged eviction is active.
+    blocks_to_evict: dict[str, list[int]] | None = None
+
     # information related to cudagraph execution
     cudagraph_stats: CUDAGraphStat | None = None
+
 
 
 # ModelRunnerOutput wrapper for async scheduling.

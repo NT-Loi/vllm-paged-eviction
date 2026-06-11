@@ -272,6 +272,42 @@ class KVCacheCoordinator(ABC):
         for manager in self.single_type_managers:
             manager.new_step_starts()
 
+    def evict_request_blocks(
+        self,
+        req_id: str,
+        phys_block_ids: list[int],
+    ) -> None:
+        """Remove specific physical blocks from a running request.
+
+        Looks up each physical block ID across all single-type managers and
+        removes it from the request's block list, then frees it back to the
+        block pool.  If prefix caching is enabled the block's hash entry is
+        also cleared via ``block_pool._maybe_evict_cached_block()``.
+
+        Args:
+            req_id:         The request identifier.
+            phys_block_ids: Physical block IDs to evict.
+        """
+        if not phys_block_ids:
+            return
+        phys_set = set(phys_block_ids)
+        blocks_to_free: list[KVCacheBlock] = []
+        for manager in self.single_type_managers:
+            req_blocks = manager.req_to_blocks.get(req_id)
+            if not req_blocks:
+                continue
+            keep = []
+            for blk in req_blocks:
+                if blk.block_id in phys_set and not blk.is_null:
+                    blocks_to_free.append(blk)
+                else:
+                    keep.append(blk)
+            manager.req_to_blocks[req_id] = keep
+        if blocks_to_free:
+            self.block_pool.free_blocks(blocks_to_free)
+
+
+
 
 class KVCacheCoordinatorNoPrefixCache(KVCacheCoordinator):
     """

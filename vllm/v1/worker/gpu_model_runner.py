@@ -867,6 +867,27 @@ class GPUModelRunner(
         self._mamba_copy_bufs: mamba_utils.MambaCopyBuffers | None = None
         self.layerwise_nvtx_hooks_registered = False
 
+        # Paged eviction tracker
+        self._eviction_tracker = None
+        paged_evict_cfg = self.cache_config.paged_evict_config
+        if paged_evict_cfg is not None and paged_evict_cfg.evict_method != "none":
+            from vllm.v1.attention.kv_eviction import BlockEvictionTracker
+            from vllm.v1.attention.backends.flash_attn import register_eviction_tracker
+            block_size = self.cache_config.block_size or 16
+            self._eviction_tracker = BlockEvictionTracker(
+                evict_method=paged_evict_cfg.evict_method,
+                block_size=block_size,
+                cache_budget=paged_evict_cfg.cache_budget,
+                initial_blocks=paged_evict_cfg.initial_blocks,
+                topk_blocks=paged_evict_cfg.topk_blocks,
+            )
+            register_eviction_tracker(self._eviction_tracker)
+            logger.info(
+                "Paged eviction enabled: method=%s budget=%d",
+                paged_evict_cfg.evict_method,
+                paged_evict_cfg.cache_budget,
+            )
+
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
         if self.speculative_config:
@@ -4096,6 +4117,27 @@ class GPUModelRunner(
         # When spec decode is enabled, defer connector finalization
         # (wait_for_save + clear metadata) until after draft model runs.
         defer_kv_connector_finalize = self.speculative_config is not None
+        # --- Paged eviction: set per-step metadata ---
+        _evict_meta = None
+        if self._eviction_tracker is not None:
+
+            from vllm.v1.attention.backends.flash_attn import set_eviction_step_meta
+            num_reqs = self.input_batch.num_reqs
+            _evict_meta = {}
+            for i in range(num_reqs):
+                rid = self.input_batch.req_ids[i]
+                req = self.requests.get(rid)
+                num_tokens = req.num_computed_tokens if req is not None else 0
+                num_scheduled = scheduler_output.num_scheduled_tokens.get(rid, 0)
+                bt = self.input_batch.block_table.get_device_tensor()
+                block_table_row = bt[i].tolist() if bt is not None else []
+                _evict_meta[rid] = {
+                    'block_table': block_table_row,
+                    'num_tokens': num_tokens + num_scheduled,
+                    'query_len': num_scheduled,
+                }
+            set_eviction_step_meta(_evict_meta)
+
         with (
             set_forward_context(
                 attn_metadata,
@@ -4427,6 +4469,35 @@ class GPUModelRunner(
                 cudagraph_stats=cudagraph_stats,
                 routed_experts_dict=routed_experts_dict,
             )
+
+            # --- Paged eviction: collect block eviction decisions ---
+            if self._eviction_tracker is not None:
+                req_num_tokens = {
+                    rid: (_evict_meta or {}).get(rid, {}).get('num_tokens', 0)
+                    for rid in req_ids_output_copy
+                }
+                evict_decisions = self._eviction_tracker.get_blocks_to_evict(
+                    req_ids_output_copy, req_num_tokens
+                )
+                if evict_decisions:
+                    # Convert logical block indices → physical block IDs
+                    phys_evict: dict[str, list[int]] = {}
+                    for rid, log_idx in evict_decisions.items():
+                        req_idx = self.input_batch.req_id_to_index.get(rid, -1)
+                        if req_idx < 0:
+                            continue
+                        bt = self.input_batch.block_table.get_device_tensor()
+                        if bt is not None and req_idx < bt.shape[0]:
+                            row = bt[req_idx].tolist()
+                            if log_idx < len(row) and row[log_idx] >= 0:
+                                phys_evict[rid] = [row[log_idx]]
+                    if phys_evict:
+                        output.blocks_to_evict = phys_evict
+                # Clear step meta
+                from vllm.v1.attention.backends.flash_attn import set_eviction_step_meta
+                set_eviction_step_meta(None)
+                _evict_meta = None
+
 
         if not self.use_async_scheduling:
             return output
